@@ -78,17 +78,35 @@ def client_registry(clients, client_name):
         return SIGN_FAILED
     else:
         new_client_id = uuid.uuid4().bytes
-        clients[client_name] = new_client_id
+        clients[client_name] = {
+            'id' : new_client_id,
+            'public_key':None,
+            'aes_key':None
+        }
         return SIGN_SUCCESS
 
 
 def read_client_message(conn):
-    msg = ClientMessage()
     c_header = conn.recv(ClientMessage.size)
+    if not c_header:
+        return None
+    msg = ClientMessage()
     msg.read_header(c_header)
-    c_payload = conn.recv(msg.payload_size)
-    msg.set_payload(c_payload)
+    if msg.payload_size > 0:
+        c_payload = conn.recv(msg.payload_size)
+        msg.set_payload(c_payload)
     return msg
+
+
+def create_response_with_aes_key(client_id,public_key,response_code):
+    aes_key = get_random_bytes(32)
+    cipher_rsa = PKCS1_OAEP.new(public_key)
+    encrypted_aes = cipher_rsa.encrypt(aes_key)
+    aes_payload = client_id + encrypted_aes
+    aes_msg = ServerMessage(SERVER_VERSION, response_code, aes_payload)
+    aes_data_to_send = aes_msg.form_message()
+    return aes_data_to_send,aes_key
+
 
 def main():
     HOST = '127.0.0.1'
@@ -101,37 +119,60 @@ def main():
         while True:
             conn, addr = s.accept()
             print('connected by', addr)
-            msg = read_client_message(conn)
-            clean_client_name = msg.payload.split(b'\x00')[0].decode('utf-8')
-            # בדיקת תקינות של הודעה שהתקבלה
-            print(f"Code: {msg.code}")
-            print(f"Name: {clean_client_name}")
-            # סיימנו בדיקה
-            if msg.code == SIGN_REQUEST:
-                response_code = client_registry(clients, clean_client_name)
-                if response_code == SIGN_SUCCESS:
-                    new_client_id = clients[clean_client_name]
-                    response_msg = ServerMessage(SERVER_VERSION, SIGN_SUCCESS, new_client_id)
-                    data_to_send = response_msg.form_message()
-                    conn.sendall(data_to_send)
-                    key_msg = read_client_message(conn)
-                    public_key = key_msg.payload[255:]
-                    client_rsa_key = RSA.import_key(public_key)
-                    print(len(public_key))
-                    aes_key = get_random_bytes(32)
-                    cipher_rsa = PKCS1_OAEP.new(client_rsa_key)
-                    encrypted_aes = cipher_rsa.encrypt(aes_key)
-                    print(len(encrypted_aes))
-                    aes_payload = new_client_id + encrypted_aes
-                    aes_msg = ServerMessage(SERVER_VERSION,RECEIVED_PUBKEY_SENT_AES, aes_payload)
-                    aes_data_to_send = aes_msg.form_message()
-                    conn.sendall(aes_data_to_send)
+            is_client_active = True
+            while is_client_active:
+                try:
+                    msg = read_client_message(conn)
+                    if not msg:
+                        is_client_active = False
+                        continue
+                    clean_client_name = msg.payload.split(b'\x00')[0].decode('utf-8')
+                    # בדיקת תקינות של הודעה שהתקבלה
+                    print(f"Code: {msg.code}")
+                    print(f"Name: {clean_client_name}")
+                    # סיימנו בדיקה
+                    if msg.code == SIGN_REQUEST:
+                        response_code = client_registry(clients, clean_client_name)
+                        if response_code == SIGN_SUCCESS:
+                            new_client_id = clients[clean_client_name]['id']
+                            print(f"[SIGN_UP] Registration successful. Client: '{clean_client_name}', ID: {new_client_id}")
+                            response_msg = ServerMessage(SERVER_VERSION, SIGN_SUCCESS, new_client_id)
+                            data_to_send = response_msg.form_message()
+                            conn.sendall(data_to_send)
+                            key_msg = read_client_message(conn)
+                            public_key = key_msg.payload[255:]
+                            client_rsa_key = RSA.import_key(public_key)
+                            clients[clean_client_name]['public_key'] = client_rsa_key
+                            print(f"[SIGN_UP] Public RSA key received and saved in dictionary for '{clean_client_name}'.")
+                            aes_data_to_send, aes_key = create_response_with_aes_key(new_client_id,client_rsa_key,RECEIVED_PUBKEY_SENT_AES)
+                            clients[clean_client_name]['aes_key'] = aes_key
+                            print(f"[SIGN_UP] Generated AES key, encrypted it. Sending Code 1602 to '{clean_client_name}'.")
+                            conn.sendall(aes_data_to_send)
 
 
-                else:
-                    response_msg = ServerMessage(SERVER_VERSION, SIGN_FAILED, b"")
-                    data_to_send = response_msg.form_message()
-                    conn.sendall(data_to_send)
+                        else:
+                            response_msg = ServerMessage(SERVER_VERSION, SIGN_FAILED, b"")
+                            data_to_send = response_msg.form_message()
+                            conn.sendall(data_to_send)
+                    elif msg.code == RECONNECT_REQUEST:
+                        print(f"[RECONNECT] Request received from '{clean_client_name}' with ID: {msg.client_id}")
+                        if (clean_client_name in clients and clients[clean_client_name]['id'] == msg.client_id
+                                and clients[clean_client_name]['public_key'] is not None):
+                            aes_data_to_send, aes_key = create_response_with_aes_key(clients[clean_client_name]['id'],
+                                                                                     clients[clean_client_name]['public_key'], RECONNECT_APPROVE)
+                            clients[clean_client_name]['aes_key'] = aes_key
+                            print(f"[RECONNECT] Client verified! New AES key generated. Sending Code 1605.")
+                            conn.sendall(aes_data_to_send)
+                        else:
+                            fail_msg = ServerMessage(SERVER_VERSION,RECONNECT_NOT_APPROVE,msg.client_id)
+                            data_to_send = fail_msg.form_message()
+                            print(f"[RECONNECT] Verification FAILED for '{clean_client_name}'. Sending Code 1606.")
+                            conn.sendall(data_to_send)
+                    print(f"\n[DEBUG] Current state of clients dictionary:\n{clients}\n")
+                except (ConnectionResetError,BrokenPipeError):
+                    print("client disconnected abruptly.")
+                    is_client_active = False
+            conn.close()
 
 
 if __name__ == "__main__":
