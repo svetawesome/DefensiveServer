@@ -1,10 +1,13 @@
 import struct
 import socket
 import uuid
+import os
 
 from Crypto.Random import get_random_bytes
 from Crypto.PublicKey import RSA
 from Crypto.Cipher import PKCS1_OAEP
+from Crypto.Cipher import AES
+from cksum import memcrc
 
 SERVER_VERSION = 3
 # client request codes
@@ -24,6 +27,8 @@ MSG_RECEIVED = 1604
 RECONNECT_APPROVE = 1605
 RECONNECT_NOT_APPROVE = 1606
 SERVER_ERROR = 1607
+#for aes key
+IV = b'\x00'*16
 
 
 class ClientMessage:
@@ -42,9 +47,29 @@ class ClientMessage:
         self.client_id, self.version, self.code, self.payload_size = struct.unpack(self.format, header)
 
     def set_payload(self, new_payload):
-        if (len(new_payload) != self.payload_size):
+        if len(new_payload) != self.payload_size:
             raise ValueError("payload size not matching the size in the header")
         self.payload = new_payload
+
+class FileSendPayload:
+    format = "<IIHH255s"
+    size = struct.calcsize(format)
+
+    def __init__(self,content_size=0, orig_file_size = 0, packet_number =0, total_packets = 0, file_name = b""):
+        self.content_size = content_size
+        self.orig_file_size = orig_file_size
+        self.packet_number = packet_number
+        self.total_packets = total_packets
+        self.file_name = file_name
+        self.file_packet = b""
+
+    def read_file_send(self, file_message):
+        self.content_size, self.orig_file_size, self.packet_number, self.total_packets, self.file_name = struct.unpack(self.format,file_message)
+
+    def set_encrypted_payload(self,file_packet):
+        if len(file_packet) != self.content_size:
+            raise ValueError("packet size did not match the content size")
+        self.file_packet = file_packet
 
 
 class ServerMessage:
@@ -126,11 +151,21 @@ def main():
                     if not msg:
                         is_client_active = False
                         continue
-                    clean_client_name = msg.payload.split(b'\x00')[0].decode('utf-8')
-                    # בדיקת תקינות של הודעה שהתקבלה
+                    if msg.code in (SIGN_REQUEST, RECONNECT_REQUEST):
+                        clean_client_name = msg.payload.split(b'\x00')[0].decode('utf-8')
+                    else:
+                        matching_clients = [name for name, data in clients.items() if data['id'] == msg.client_id]
+                        if matching_clients:
+                            clean_client_name = matching_clients[0]
+                        else:
+                            print(f"[SECURITY] Unknown client ID attempt(Code{msg.code}).Closing connection.")
+                            error_msg = ServerMessage(SERVER_VERSION,SERVER_ERROR,b"")
+                            error_to_send = error_msg.form_message()
+                            conn.sendall(error_to_send)
+                            is_client_active = False
+                            continue
                     print(f"Code: {msg.code}")
                     print(f"Name: {clean_client_name}")
-                    # סיימנו בדיקה
                     if msg.code == SIGN_REQUEST:
                         response_code = client_registry(clients, clean_client_name)
                         if response_code == SIGN_SUCCESS:
@@ -168,6 +203,40 @@ def main():
                             data_to_send = fail_msg.form_message()
                             print(f"[RECONNECT] Verification FAILED for '{clean_client_name}'. Sending Code 1606.")
                             conn.sendall(data_to_send)
+
+                    elif msg.code == FILE_SEND:
+                        print(f"[SERVER] Processing incoming file from client...")
+                        file_data = FileSendPayload()
+                        file_data.read_file_send(msg.payload[:FileSendPayload.size])
+                        file_data.set_encrypted_payload(msg.payload[FileSendPayload.size:])
+                        cipher_machine = AES.new(clients[clean_client_name]['aes_key'],AES.MODE_CBC,IV)
+                        decrypted_data = cipher_machine.decrypt(file_data.file_packet)
+                        decrypted_data = decrypted_data[:file_data.orig_file_size]
+                        calculated_crc = memcrc(decrypted_data)
+                        print(f"[SERVER] Calculated CRC for file: {calculated_crc}")
+                        response_payload = struct.pack("<16sI255sI",clients[clean_client_name]['id'],file_data.content_size,file_data.file_name,calculated_crc)
+                        response_msg = ServerMessage(SERVER_VERSION,FILE_RECEIVED,response_payload)
+                        data_to_send = response_msg.form_message()
+                        conn.sendall(data_to_send)
+                        crc_msg = read_client_message(conn)
+                        if crc_msg.code == CRC_OK:
+                            clean_file_name = file_data.file_name.split(b'\x00')[0].decode('utf-8')
+                            os.makedirs("clients files",exist_ok=True)
+                            file_path = os.path.join("clients files",clean_file_name)
+                            with open(file_path,"wb") as f:
+                                f.write(decrypted_data)
+                            print(f"[SERVER] CRC verified successfully by client! File saved at: {file_path}")
+                            msg_approve = clients[clean_client_name]["id"]
+                            full_msg_approve = ServerMessage(SERVER_VERSION, MSG_RECEIVED, msg_approve)
+                            approve_to_send = full_msg_approve.form_message()
+                            conn.sendall(approve_to_send)
+                        elif crc_msg.code == CRC_NOT_OK_RESEND:
+                            print (f"[SERVER] Invalid CRC reported by client. Waiting for resend...")
+                        elif crc_msg.code == CRC_NOT_OK_BAIL:
+                            print(f"[SERVER] Client gave up after 4 failed CRC checks. Aborting save.")
+                            msg_approve = clients[clean_client_name]["id"]
+                            full_msg_approve = ServerMessage(SERVER_VERSION, MSG_RECEIVED, msg_approve)
+                            approve_to_send = full_msg_approve.form_message()
                     print(f"\n[DEBUG] Current state of clients dictionary:\n{clients}\n")
                 except (ConnectionResetError,BrokenPipeError):
                     print("client disconnected abruptly.")
